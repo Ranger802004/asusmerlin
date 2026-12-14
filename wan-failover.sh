@@ -66,11 +66,21 @@ if [[ "$(dirname "${0}")" == "." ]] &>/dev/null;then
 fi
 
 # Set Script Mode
-if [[ "$#" == "1" ]] &>/dev/null;then
+# MODIFIED: the condition used to be "$#" == "1" (only a single argument accepted). AMTM calls the script with
+# TWO positional arguments to check amtmupdate compatibility: "<script> amtmupdate check".
+# We now accept 1 OR 2 arguments, without changing the existing single-argument behavior.
+if [[ "$#" -ge "1" ]] &>/dev/null;then
   mode="${1#}"
+  # ADDED: capture the 2nd positional argument (e.g. "check"), only used by the amtmupdate mode below.
+  if [[ "$#" -ge "2" ]] &>/dev/null;then
+    AMTMUPDATEACTION="${2#}"
+  else
+    AMTMUPDATEACTION=""
+  fi
 else
   # Default to Menu Mode if no argument specified
   mode="menu"
+  AMTMUPDATEACTION=""
 fi
 scriptmode ()
 {
@@ -187,6 +197,14 @@ elif [[ "${mode}" == "switchwan" ]] &>/dev/null;then
 elif [[ "${mode}" == "update" ]] &>/dev/null;then
   logger -p 6 -t "${ALIAS}" "Debug - Script Mode: ${mode}"
   update || return 1
+elif [[ "${mode}" == "amtmupdate" ]] &>/dev/null;then
+  # ADDED: support for the AMTM automatic script update mechanism ("amtmupdate").
+  # AMTM detects compatibility by grepping for the word "amtmupdate" in the script, then calls:
+  #   - "<script> amtmupdate check"  to find out whether the feature is enabled (exit code 0) or not (1)
+  #   - "<script> amtmupdate"        (no argument) to actually perform the update
+  # The script's exit code (handled via "set -e" and "|| return 1") is what AMTM reads.
+  logger -p 6 -t "${ALIAS}" "Debug - Script Mode: ${mode} - Action: ${AMTMUPDATEACTION:-update}"
+  amtmupdate || return 1
 elif [[ "${mode}" == "resetconfig" ]] &>/dev/null;then 
   resetconfig
 else
@@ -1200,6 +1218,64 @@ fi
 
 [[ -n "${passiveupdate+x}" ]] &>/dev/null && unset passiveupdate
 return
+}
+
+# ADDED: AMTM-compatible update function ("amtmupdate").
+# Reference: https://github.com/Ranger802004/asusmerlin - AMTM's "amtmupdate" guide (thelonelycoder, SNBForums).
+# Protocol expected by AMTM (AMTM detects compatibility by grepping the script for the word "amtmupdate"):
+#   - "<script> amtmupdate check": must NOT make any changes, only return an exit code
+#       0 = automatic update via AMTM is enabled for this script
+#       1 = automatic update via AMTM is disabled (e.g. Developer Version/DEVMODE=2)
+#   - "<script> amtmupdate" (no second argument): actually performs the update, with minimal output
+#       (2 lines, as recommended in the AMTM guide), exit code 0 on success, 1 on failure.
+# AMTM itself determines whether an update is available before calling "amtmupdate" (without "check"),
+# so this function does not need to compare versions in the "check" case.
+amtmupdate ()
+{
+logger -p 6 -t "${ALIAS}" "Debug - Function: amtmupdate - Action: ${AMTMUPDATEACTION:-update}"
+
+# Load the configuration if present, to know the DEVMODE chosen by the user (update channel)
+[[ -f "${CONFIGFILE}" ]] &>/dev/null && { setvariables || return 1 ;}
+[[ -z "${DEVMODE+x}" ]] &>/dev/null && DEVMODE="0"
+
+# Case 1: AMTM checks compatibility with "<script> amtmupdate check" - no output, only the return code
+if [[ "${AMTMUPDATEACTION:-}" == "check" ]] &>/dev/null;then
+  if [[ "${DEVMODE}" == "2" ]] &>/dev/null;then
+    # Local Developer Version: same behavior as the existing update() function, which already disallows
+    # automatic updates in this mode
+    return 1
+  else
+    return 0
+  fi
+fi
+
+# Case 2: AMTM requests the actual update with "<script> amtmupdate" (no second argument)
+if [[ "${DEVMODE}" == "2" ]] &>/dev/null;then
+  logger -p 2 -t "${ALIAS}" "Update - ***Error*** amtmupdate is not available while running a Developer Version"
+  return 1
+elif [[ "${DEVMODE}" == "1" ]] &>/dev/null;then
+  DOWNLOADPATH="${REPO}wan-failover-beta.sh"
+else
+  DOWNLOADPATH="${REPO}wan-failover.sh"
+fi
+
+# Minimal output expected by AMTM (2 lines, following Diversion's example in the amtmupdate guide)
+echo -e "i  Running function amtmupdate"
+
+REMOTEVERSION="$(/usr/sbin/curl -s "${DOWNLOADPATH}" 2>/dev/null | grep -v "grep" | grep -w "# Version:" | awk '{print $3}')"
+if [[ -z "${REMOTEVERSION}" ]] &>/dev/null;then
+  echo -e "x  ${FRIENDLYNAME} amtmupdate failed - Unable to retrieve remote version"
+  logger -p 2 -st "${ALIAS}" "Update - ***Error*** amtmupdate unable to retrieve remote version from ${DOWNLOADPATH}"
+  return 1
+fi
+
+/usr/sbin/curl -s "${DOWNLOADPATH}" -o "${0}" 2>/dev/null && chmod 755 "${0}" \
+&& { logger -p 4 -st "${ALIAS}" "Update - ${ALIAS} has been updated to version: ${REMOTEVERSION} via amtmupdate" \
+     && echo -e "\xe2\x9c\x94  ${FRIENDLYNAME} ${REMOTEVERSION} amtmupdate complete" \
+     && return 0 ;} \
+|| { logger -p 2 -st "${ALIAS}" "Update - ***Error*** Unable to update ${ALIAS} via amtmupdate" \
+     && echo -e "x  ${FRIENDLYNAME} amtmupdate failed" \
+     && return 1 ;}
 }
 
 # Cronjob
