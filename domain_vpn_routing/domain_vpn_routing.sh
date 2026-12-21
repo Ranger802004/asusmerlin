@@ -888,6 +888,25 @@ if [[ "${mode}" == "install" ]] &>/dev/null;then
     || logger -p 2 -st "${ALIAS}" "Install - ***Error*** Failed to add ${ALIAS} Query Policy All to wgclient-start"
   fi
 
+  # Create services-start if it does not exist
+  if [[ ! -f "/jffs/scripts/services-start" ]] &>/dev/null;then
+    logger -p 5 -st "${ALIAS}" "Install - Creating services-start script"
+    touch -a /jffs/scripts/services-start \
+    && chmod 755 /jffs/scripts/services-start \
+    && echo "#!/bin/sh" >> /jffs/scripts/services-start \
+    && logger -p 4 -st "${ALIAS}" "Install - services-start script has been created" \
+    || logger -p 2 -st "${ALIAS}" "Install - ***Error*** Failed to create services-start script"
+  fi
+
+  # Add Script to services-start
+  if [[ -z "$(grep -w "# domain_vpn_routing_restoreall" /jffs/scripts/services-start)" ]] &>/dev/null;then
+    cmdline="bootdelayinitialized=1 sh ${0} restorepolicy all"
+    logger -p 5 -st "${ALIAS}" "Install - Adding ${ALIAS} restore to services-start"
+    echo -e "\r\n${cmdline} # domain_vpn_routing_restoreall" >> /jffs/scripts/services-start \
+    && logger -p 4 -st "${ALIAS}" "Install - ${ALIAS} restore added to services-start" \
+    || logger -p 2 -st "${ALIAS}" "Install - ***Error*** Failed to add ${ALIAS} restore to services-start"
+  fi
+
   # Check Alias
   checkalias || return
 
@@ -995,6 +1014,15 @@ if [[ "${mode}" == "uninstall" ]] &>/dev/null;then
     sed -i '\~# domain_vpn_routing_queryall~d' /jffs/scripts/wgclient-start \
     && logger -p 4 -st "${ALIAS}" "Uninstall - Removed Query Policy All from wgclient-start" \
     || logger -p 2 -st "${ALIAS}" "Uninstall - ***Error*** Failed to remove Query Policy All from wgclient-start"
+  fi
+
+  # Remove Script from services-start
+  cmdline="bootdelayinitialized=1 sh ${0} restorepolicy all"
+  if [[ -n "$(grep -e "^${cmdline}" /jffs/scripts/services-start)" ]] &>/dev/null;then
+    logger -p 5 -st "${ALIAS}" "Uninstall - Removing Restore Policy from services-start"
+    sed -i '\~# domain_vpn_routing_restoreall~d' /jffs/scripts/services-start \
+    && logger -p 4 -st "${ALIAS}" "Uninstall - Removed Restore Policy from services-start" \
+    || logger -p 2 -st "${ALIAS}" "Uninstall - ***Error*** Failed to remove Restore Policy from services-start"
   fi
 
   # Delete Policies
@@ -3406,8 +3434,18 @@ createipmarkrules ()
 {
 if [[ -n "${STATE}" ]] &>/dev/null && [[ -n "${FWMARK}" ]] &>/dev/null && [[ "${ENABLE}" == "1" ]] &>/dev/null;then
   if [[ "${IPV6SERVICE}" != "disabled" ]] &>/dev/null;then
+    # Determine if the IPv6 path is usable
+    IPv6UP="0"
+    if [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" -ge "1" ]] &>/dev/null;then
+      IPv6UP="1"
+    elif [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" == "0" ]] &>/dev/null;then
+      IPv6UP="0"
+    elif [[ -n "${IPV6ADDR}" ]] &>/dev/null || [[ -n "$(${ipbinpath}ip -6 route show default dev ${IFNAME} table ${IPV6ROUTETABLE})" ]] &>/dev/null;then
+      IPv6UP="1"
+    fi
+
     # Create FWMark IPv6 Rule
-    if { [[ -n "${IPV6ADDR}" ]] &>/dev/null || [[ -n "$(${ipbinpath}ip -6 route show default dev ${IFNAME} table ${IPV6ROUTETABLE})" ]] &>/dev/null ;} && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} table ${IPV6ROUTETABLE} priority ${PRIORITY} 2>/dev/null || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "'${IPV6ROUTETABLE}'") {print}')" ]] &>/dev/null;then
+    if [[ "${IPv6UP}" == "1" ]] &>/dev/null && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} table ${IPV6ROUTETABLE} priority ${PRIORITY} 2>/dev/null || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "'${IPV6ROUTETABLE}'") {print}')" ]] &>/dev/null;then
       logger -p 5 -t "${ALIAS}" "Create IP Mark Rules - Checking for IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK} Priority: ${PRIORITY}"
       ${ipbinpath}ip -6 rule add from all fwmark ${FWMARK}/${MASK} table ${IPV6ROUTETABLE} priority ${PRIORITY} \
       && logger -p 4 -st "${ALIAS}" "Create IP Mark Rules - Added IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK} Priority: ${PRIORITY}" \
@@ -3420,7 +3458,7 @@ if [[ -n "${STATE}" ]] &>/dev/null && [[ -n "${FWMARK}" ]] &>/dev/null && [[ "${
         || logger -p 2 -st "${ALIAS}" "Create IP Mark Rules - ***Error*** Failed to delete Unreachable IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK} Priority: ${PRIORITY}"
       fi
     # Create FWMark Unreachable IPv6 Rule
-    elif { [[ -z "${IPV6ADDR}" ]] &>/dev/null && [[ -z "$(${ipbinpath}ip -6 route show default dev ${IFNAME} table ${IPV6ROUTETABLE})" ]] &>/dev/null ;} && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} priority ${PRIORITY} 2>/dev/null | grep -w "unreachable" || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "unreachable") {print}')" ]] &>/dev/null;then
+    elif [[ "${IPv6UP}" == "0" ]] &>/dev/null && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} priority ${PRIORITY} 2>/dev/null | grep -w "unreachable" || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "unreachable") {print}')" ]] &>/dev/null;then
       logger -p 5 -t "${ALIAS}" "Create IP Mark Rules - Checking for Unreachable IP Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK} Priority: ${PRIORITY}"
       ${ipbinpath}ip -6 rule add unreachable from all fwmark ${FWMARK}/${MASK} priority ${PRIORITY} \
       && logger -p 4 -st "${ALIAS}" "Create IP Mark Rules - Added Unreachable IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK} Priority: ${PRIORITY}" \
@@ -3433,6 +3471,7 @@ if [[ -n "${STATE}" ]] &>/dev/null && [[ -n "${FWMARK}" ]] &>/dev/null && [[ "${
         || logger -p 2 -st "${ALIAS}" "Create IP Mark Rules - Failed to delete IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK} Priority: ${PRIORITY}"
       fi
     fi
+    unset IPv6UP
   fi
 	
   # Create FWMark IPv4 Rule
@@ -3658,8 +3697,10 @@ elif [[ "${INTERFACE}" == "wgc1" ]] &>/dev/null;then
 	IFNAME="$(${ipbinpath}ip -br addr show to ${ipaddr} | awk '{print $1}')"
 	unset ipaddr
   fi  
-  IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
-  IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  if [[ -n "${IFNAME}" ]] &>/dev/null;then
+    IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
+    IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  fi
   RGW="2"
   if [[ "${ipcompmode}" == "1" ]] &>/dev/null;then
     ROUTETABLE="${INTERFACE}"
@@ -3686,8 +3727,10 @@ elif [[ "${INTERFACE}" == "wgc2" ]] &>/dev/null;then
 	IFNAME="$(${ipbinpath}ip -br addr show to ${ipaddr} | awk '{print $1}')"
 	unset ipaddr
   fi    
-  IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
-  IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  if [[ -n "${IFNAME}" ]] &>/dev/null;then
+    IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
+    IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  fi
   RGW="2"
   if [[ "${ipcompmode}" == "1" ]] &>/dev/null;then
     ROUTETABLE="${INTERFACE}"
@@ -3714,8 +3757,10 @@ elif [[ "${INTERFACE}" == "wgc3" ]] &>/dev/null;then
 	IFNAME="$(${ipbinpath}ip -br addr show to ${ipaddr} | awk '{print $1}')"
 	unset ipaddr
   fi  
-  IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
-  IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  if [[ -n "${IFNAME}" ]] &>/dev/null;then
+    IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
+    IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  fi
   RGW="2"
   if [[ "${ipcompmode}" == "1" ]] &>/dev/null;then
     ROUTETABLE="${INTERFACE}"
@@ -3742,8 +3787,10 @@ elif [[ "${INTERFACE}" == "wgc4" ]] &>/dev/null;then
 	IFNAME="$(${ipbinpath}ip -br addr show to ${ipaddr} | awk '{print $1}')"
 	unset ipaddr
   fi  
-  IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
-  IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  if [[ -n "${IFNAME}" ]] &>/dev/null;then
+    IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
+    IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  fi
   RGW="2"
   if [[ "${ipcompmode}" == "1" ]] &>/dev/null;then
     ROUTETABLE="${INTERFACE}"
@@ -3770,8 +3817,10 @@ elif [[ "${INTERFACE}" == "wgc5" ]] &>/dev/null;then
 	IFNAME="$(${ipbinpath}ip -br addr show to ${ipaddr} | awk '{print $1}')"
 	unset ipaddr
   fi   
-  IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
-  IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  if [[ -n "${IFNAME}" ]] &>/dev/null;then
+    IPADDR="$(ifconfig ${IFNAME} | grep -oE "inet addr:\S*" | grep -m 1 -oE "((25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?))")"
+    IPV6ADDR="$(ifconfig ${IFNAME} 2>/dev/null | grep "inet6 addr.*Scope:Global" | grep -oE "(([[:xdigit:]]{1,4}::?){1,7}[[:xdigit:]|::]{1,4})")"
+  fi
   RGW="2"
   if [[ "${ipcompmode}" == "1" ]] &>/dev/null;then
     ROUTETABLE="${INTERFACE}"
@@ -6989,12 +7038,11 @@ for RESTOREASN in ${RESTOREASNS};do
   routingdirector || return
   
   # Check if Interface State is Up or Down
-  if [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" == "0" ]] &>/dev/null;then
+  if [[ "${TYPE}" == "WAN" ]] &>/dev/null && [[ "${STATE}" != "2" ]] &>/dev/null;then
     logger -p 3 -st "${ALIAS}" "Restore ASN Cache - Interface ${INTERFACE} for ${RESTOREASN} is ${STATE_DESC}"
     continue
-  elif [[ "${TYPE}" == "WAN" ]] &>/dev/null && [[ "${STATE}" != "2" ]] &>/dev/null;then
-    logger -p 3 -st "${ALIAS}" "Restore ASN Cache - Interface ${INTERFACE} for ${RESTOREASN} is ${STATE_DESC}"
-    continue
+  elif [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" == "0" ]] &>/dev/null;then
+    logger -p 3 -st "${ALIAS}" "Restore ASN Cache - Interface ${INTERFACE} for ${RESTOREASN} is ${STATE_DESC}, restoring fail-closed rules"
   fi
   
   # Check if IPv6 is enabled and query for IPv6 subnets
@@ -7123,12 +7171,11 @@ for RESTOREPOLICY in ${RESTOREPOLICIES};do
   routingdirector || return
 
   # Check if Interface State is Up or Down
-  if [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" == "0" ]] &>/dev/null;then
+  if [[ "${TYPE}" == "WAN" ]] &>/dev/null && [[ "${STATE}" != "2" ]] &>/dev/null;then
     logger -p 3 -st "${ALIAS}" "Restore Policy - Interface ${INTERFACE} for ${RESTOREPOLICY} is ${STATE_DESC}"
     continue
-  elif [[ "${TYPE}" == "WAN" ]] &>/dev/null && [[ "${STATE}" != "2" ]] &>/dev/null;then
-    logger -p 3 -st "${ALIAS}" "Restore Policy - Interface ${INTERFACE} for ${RESTOREPOLICY} is ${STATE_DESC}"
-    continue
+  elif [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" == "0" ]] &>/dev/null;then
+    logger -p 3 -st "${ALIAS}" "Restore Policy - Interface ${INTERFACE} for ${RESTOREPOLICY} is ${STATE_DESC}, restoring fail-closed rules"
   fi
   
   # Set Restore Mode to default flags - Mode 1: Does not check IPSet against policy files, Mode 2: Check IPSet against policy files
@@ -7199,8 +7246,18 @@ for RESTOREPOLICY in ${RESTOREPOLICIES};do
 
   # IPv6
   if [[ "${IPV6SERVICE}" != "disabled" ]] &>/dev/null;then
+    # Determine if the IPv6 path is usable
+    IPv6UP="0"
+    if [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" -ge "1" ]] &>/dev/null;then
+      IPv6UP="1"
+    elif [[ "${TYPE}" == "VPN" ]] &>/dev/null && [[ "${STATE}" == "0" ]] &>/dev/null;then
+      IPv6UP="0"
+    elif [[ -n "${IPV6ADDR}" ]] &>/dev/null || [[ -n "$(${ipbinpath}ip -6 route show default dev ${IFNAME} table ${IPV6ROUTETABLE})" ]] &>/dev/null;then
+      IPv6UP="1"
+    fi
+
     # Create FWMark IPv6 Rule
-    if [[ -n "${FWMARK}" ]] &>/dev/null && { [[ -n "${IPV6ADDR}" ]] &>/dev/null || [[ -n "$(${ipbinpath}ip -6 route show default dev ${IFNAME} table ${IPV6ROUTETABLE})" ]] &>/dev/null ;} && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} table ${IPV6ROUTETABLE} priority ${PRIORITY} 2>/dev/null || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "'${IPV6ROUTETABLE}'") {print}')" ]] &>/dev/null;then
+    if [[ -n "${FWMARK}" ]] &>/dev/null && [[ "${IPv6UP}" == "1" ]] &>/dev/null && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} table ${IPV6ROUTETABLE} priority ${PRIORITY} 2>/dev/null || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "'${IPV6ROUTETABLE}'") {print}')" ]] &>/dev/null;then
       logger -p 5 -t "${ALIAS}" "Restore Policy - Checking for IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK}"
       ${ipbinpath}ip -6 rule add from all fwmark ${FWMARK}/${MASK} table ${IPV6ROUTETABLE} priority ${PRIORITY} \
       && logger -p 4 -t "${ALIAS}" "Restore Policy - Added IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK}" \
@@ -7213,7 +7270,7 @@ for RESTOREPOLICY in ${RESTOREPOLICIES};do
         || logger -p 2 -st "${ALIAS}" "Restore Policy - ***Error*** Failed to add Unreachable IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK}"
       fi
     # Create FWMark Unreachable IPv6 Rule
-    elif [[ -n "${FWMARK}" ]] &>/dev/null && { [[ -z "${IPV6ADDR}" ]] &>/dev/null && [[ -z "$(${ipbinpath}ip -6 route show default dev ${IFNAME} table ${IPV6ROUTETABLE})" ]] &>/dev/null ;} && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} priority ${PRIORITY} 2>/dev/null | grep -w "unreachable" || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "unreachable") {print}')" ]] &>/dev/null;then
+    elif [[ -n "${FWMARK}" ]] &>/dev/null && [[ "${IPv6UP}" == "0" ]] &>/dev/null && [[ -z "$(${ipbinpath}ip -6 rule list from all fwmark ${FWMARK}/${MASK} priority ${PRIORITY} 2>/dev/null | grep -w "unreachable" || ${ipbinpath}ip -6 rule list | awk '($1 == "'${PRIORITY}':" && $2 == "from" && $3 == "all" && $4 == "fwmark" && $5 == "'${FWMARK}'/'${MASK}'" && $NF == "unreachable") {print}')" ]] &>/dev/null;then
       logger -p 5 -t "${ALIAS}" "Restore Policy - Checking for Unreachable IP Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK}"
       ${ipbinpath}ip -6 rule add unreachable from all fwmark ${FWMARK}/${MASK} priority ${PRIORITY} \
       && logger -p 4 -t "${ALIAS}" "Restore Policy - Added Unreachable IP Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK}" \
@@ -7226,6 +7283,7 @@ for RESTOREPOLICY in ${RESTOREPOLICIES};do
         || logger -p 2 -st "${ALIAS}" "Restore Policy - Failed to delete IPv6 Rule for Interface: ${INTERFACE} using FWMark: ${FWMARK}/${MASK}"
       fi
     fi
+    unset IPv6UP
 
     # Create IPv6 IP6Tables OUTPUT Rule
     if [[ -n "${FWMARK}" ]] &>/dev/null && [[ -z "$(ip6tables -t mangle -nvL OUTPUT | awk '$3 == "MARK" && $4 == "all" && $10 == "'${IPSETPREFIX}'-'${RESTOREPOLICY}'-v6" && ( $NF == "'${FWMARK}'" || $NF == "'${FWMARK}'/'${MASK}'")')" ]] &>/dev/null;then
