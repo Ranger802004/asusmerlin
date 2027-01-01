@@ -1517,6 +1517,14 @@ if [[ "${configdefaultssync}" == "0" ]] &>/dev/null;then
     logger -p 6 -t "${ALIAS}" "Debug - Setting RECURSIVEPINGCHECK Default: 1 Iteration"
     echo -e "RECURSIVEPINGCHECK=1" >> ${CONFIGFILE}
   fi
+  # ADDED: Grace period (in seconds) before sending a "Failure Detected" notification/email for WAN1.
+  # Goal: avoid an email on every micro-outage of a 4G/5G backup link (WAN1) as long as WAN0 (e.g. fiber)
+  # remains up. WAN1 must stay at 100% packet loss for at least WAN1EMAILGRACE consecutive seconds before
+  # a "Failure Detected" email is triggered. See the checkwan1emailgrace() function.
+  if [[ -z "$(sed -n '/\bWAN1EMAILGRACE=\b/p' "${CONFIGFILE}")" ]] &>/dev/null;then
+    logger -p 6 -t "${ALIAS}" "Debug - Setting WAN1EMAILGRACE Default: 30 Seconds"
+    echo -e "WAN1EMAILGRACE=30" >> ${CONFIGFILE}
+  fi
   if [[ -z "$(sed -n '/\bDEVMODE=\b/p' "${CONFIGFILE}")" ]] &>/dev/null;then
     logger -p 6 -t "${ALIAS}" "Debug - Creating DEVMODE Default: Disabled"
     echo -e "DEVMODE=0" >> ${CONFIGFILE}
@@ -1814,6 +1822,9 @@ if [[ "${WANSMODE}" == "lb" ]] &>/dev/null || [[ "${DEVMODE}" -ge "1" ]] &>/dev/
   printf "  (39) Configure WAN0 Mask             WAN0 Mask: ${LIGHTBLUE}${WAN0MASK}${NOCOLOR}\n"
   printf "  (40) Configure WAN1 Mask             WAN1 Mask: ${LIGHTBLUE}${WAN1MASK}${NOCOLOR}\n"
 fi
+# ADDED: New menu option (41) to configure the grace period before a WAN1 "Failure Detected" email.
+# Placed after the conditional Load Balance block (options 33-40) so the existing options don't need renumbering.
+printf "  (41) Configure WAN1 Email Grace      WAN1 Email Grace Period: ${LIGHTBLUE}${WAN1EMAILGRACE} Seconds${NOCOLOR}\n"
 
 # Unset Variables
 [[ -n "${wan0qosibw+x}" ]] &>/dev/null && unset wan0qosibw
@@ -2567,6 +2578,18 @@ NEWVARIABLES="${NEWVARIABLES} FAILOVERTIMEOUT=|${SETFAILOVERTIMEOUT}"
     fi
   done
   NEWVARIABLES="${NEWVARIABLES} WAN1MASK=|${SETWAN1MASK}"
+  [[ "${RESTARTREQUIRED}" == "0" ]] &>/dev/null && RESTARTREQUIRED="1"
+  ;;
+  '41')      # ADDED: WAN1EMAILGRACE - Grace period before a "Failure Detected" email for WAN1
+  while true &>/dev/null;do
+    read -p "Configure WAN1 Email Grace Period - WAN1 must remain at 100% packet loss for at least this many seconds before a Failure Detected email is sent.  Useful for a 4G/5G backup link to ignore brief micro-outages.  Use 0 to restore the original immediate behavior: " value
+    value=${value//[$'\t\r\n']/}
+    case ${value} in
+      [0123456789]* ) SETWAN1EMAILGRACE="${value}"; break;;
+      * ) echo -e "${RED}Invalid Selection!!! ***Value is in seconds***${NOCOLOR}"
+    esac
+  done
+  NEWVARIABLES="${NEWVARIABLES} WAN1EMAILGRACE=|${SETWAN1EMAILGRACE}"
   [[ "${RESTARTREQUIRED}" == "0" ]] &>/dev/null && RESTARTREQUIRED="1"
   ;;
   'r'|'return'|'menu')
@@ -4387,6 +4410,90 @@ unset GETWANMODE
 return
 }
 
+# ADDED: Function that manages the "Failure Detected" email grace period for WAN1.
+# Purpose: since WAN1 is a backup link (e.g. 4G/5G), we do NOT want an email on every few-second
+# micro-outage while WAN0 (e.g. fiber) stays up. WAN1 must remain at 100% packet loss for at least
+# WAN1EMAILGRACE consecutive seconds (configurable, default 30s; WAN1EMAILGRACE=0 restores the original
+# immediate behavior) before a "Failure Detected" email is triggered. If WAN1 recovers before the grace
+# period expires, no email is sent, either for the failure or for the matching restoration.
+# IMPORTANT: This function ONLY affects the "email" variable (notification trigger). It does NOT delay or
+# alter WAN1STATUS, nor the actual Failover switch, which both keep reacting immediately.
+# Must be called with the STATUS variable set to the newly detected WAN1 status
+# ("CONNECTED", "DISCONNECTED", "UNPLUGGED" or "DISABLED"), with READYSTATE already set.
+checkwan1emailgrace ()
+{
+logger -p 6 -t "${ALIAS}" "Debug - Function: checkwan1emailgrace"
+
+# Do nothing until the script is in a ready state (READYSTATE == 0), same as the original logic
+{ [[ -n "${READYSTATE+x}" ]] &>/dev/null && [[ -n "${STATUS+x}" ]] &>/dev/null ;} || return 0
+[[ "${READYSTATE}" == "0" ]] &>/dev/null && return 0
+
+# Default value if WAN1EMAILGRACE is missing from the configuration (backward compatibility / script update)
+[[ -z "${WAN1EMAILGRACE+x}" ]] &>/dev/null && WAN1EMAILGRACE="30"
+
+# ADDED: The grace period only makes sense in Failover Mode, where WAN1 is a backup link. In any other mode (e.g. Load
+# Balance) WAN1 carries traffic, so keep the original behavior: an email on any WAN1 status change.
+if [[ "${WANSMODE:-fo}" != "fo" ]] &>/dev/null;then
+  { [[ -n "${WAN1STATUS+x}" ]] &>/dev/null && [[ "${WAN1STATUS}" != "${STATUS}" ]] &>/dev/null ;} && { [[ "${email}" != "1" ]] &>/dev/null && email="1" ;}
+  return 0
+fi
+
+if [[ "${STATUS}" == "DISCONNECTED" ]] &>/dev/null;then
+  if [[ -z "${WAN1FAILURESTART+x}" ]] &>/dev/null || [[ -z "${WAN1FAILURESTART}" ]] &>/dev/null;then
+    # First detection of the WAN1 outage: start the timer but do NOT send an email yet
+    WAN1FAILURESTART="$(date +%s)"
+    logger -p 5 -t "${ALIAS}" "Debug - WAN1 Email Grace - Starting ${WAN1EMAILGRACE} second grace period before WAN1 Failure Notification"
+  elif [[ "${WAN1EMAILSENT:-0}" != "1" ]] &>/dev/null;then
+    WAN1DOWNELAPSED="$(($(date +%s)-${WAN1FAILURESTART}))"
+    if [[ "${WAN1EMAILGRACE}" == "0" ]] &>/dev/null || [[ "${WAN1DOWNELAPSED}" -ge "${WAN1EMAILGRACE}" ]] &>/dev/null;then
+      # Grace period expired (or disabled via WAN1EMAILGRACE=0): this is a genuine failure, allow the email
+      [[ "${email}" != "1" ]] &>/dev/null && email="1"
+      WAN1EMAILSENT="1"
+      logger -p 1 -st "${ALIAS}" "Failure Detected - WAN1 has been Disconnected for ${WAN1DOWNELAPSED} seconds (Grace Period: ${WAN1EMAILGRACE} Seconds)"
+    fi
+  fi
+elif [[ -n "${WAN1FAILURESTART+x}" ]] &>/dev/null && [[ -n "${WAN1FAILURESTART}" ]] &>/dev/null;then
+  # WAN1 is no longer DISCONNECTED (CONNECTED/UNPLUGGED/DISABLED, etc.): close out the current grace window
+  WAN1DOWNELAPSED="$(($(date +%s)-${WAN1FAILURESTART}))"
+  if [[ "${WAN1EMAILSENT:-0}" == "1" ]] &>/dev/null;then
+    # A failure email was sent for this outage, so allow the matching restoration email
+    { [[ -n "${WAN1STATUS+x}" ]] &>/dev/null && [[ "${WAN1STATUS}" != "${STATUS}" ]] &>/dev/null ;} && { [[ "${email}" != "1" ]] &>/dev/null && email="1" ;}
+  else
+    # Outage was shorter than the grace period (false positive/micro-outage): no failure email had been
+    # sent, so we don't notify the recovery either, per the user's request
+    logger -p 5 -t "${ALIAS}" "Debug - WAN1 Email Grace - WAN1 recovered after ${WAN1DOWNELAPSED} seconds (Below ${WAN1EMAILGRACE} second Grace Period) - Notification Suppressed"
+  fi
+  unset WAN1FAILURESTART
+  WAN1EMAILSENT="0"
+else
+  # No grace window currently active (e.g. UNPLUGGED/DISABLED -> CONNECTED directly): same behavior as the
+  # original logic, an email is sent on any state change
+  { [[ -n "${WAN1STATUS+x}" ]] &>/dev/null && [[ "${WAN1STATUS}" != "${STATUS}" ]] &>/dev/null ;} && { [[ "${email}" != "1" ]] &>/dev/null && email="1" ;}
+fi
+
+return 0
+}
+
+# ADDED: Predicate telling whether WAN1 (backup link) is currently inside its WAN1EMAILGRACE window. Returns 0 (true)
+# only when ALL of these are true: the script is ready, the grace period is enabled (WAN1EMAILGRACE > 0), Failover
+# Mode is used, WAN0 is CONNECTED and Primary (WAN1 is a pure backup), and the WAN1 failure timer (WAN1FAILURESTART)
+# is running and has not yet reached WAN1EMAILGRACE seconds. When called with the argument "start" and the timer is
+# not running yet, it starts the timer first (first detection of a WAN1 failure).
+wan1graceactive ()
+{
+{ [[ -n "${READYSTATE+x}" ]] &>/dev/null && [[ "${READYSTATE}" != "0" ]] &>/dev/null ;} || return 1
+[[ "${WAN1EMAILGRACE:-30}" -gt "0" ]] &>/dev/null || return 1
+[[ "${WANSMODE:-}" == "fo" ]] &>/dev/null || return 1
+[[ "${WAN0STATUS:-}" == "CONNECTED" ]] &>/dev/null || return 1
+[[ "$(nvram get wan1_primary 2>/dev/null)" != "1" ]] &>/dev/null || return 1
+if [[ -z "${WAN1FAILURESTART:-}" ]] &>/dev/null;then
+  [[ "${1:-}" == "start" ]] &>/dev/null || return 1
+  WAN1FAILURESTART="$(date +%s)"
+  logger -p 5 -t "${ALIAS}" "Debug - WAN1 Email Grace - Starting ${WAN1EMAILGRACE:-30} second grace period before WAN1 Failure Notification"
+fi
+[[ "$(($(date +%s)-${WAN1FAILURESTART}))" -lt "${WAN1EMAILGRACE:-30}" ]] &>/dev/null
+}
+
 # Set WAN Status
 setwanstatus ()
 {
@@ -4404,7 +4511,11 @@ if [[ "${WANSTATUSMODE}" == "1" ]] &>/dev/null;then
     [[ -n "${PACKETLOSS+x}" ]] &>/dev/null && WAN0PACKETLOSS="${PACKETLOSS}"
     logger -p 6 -t "${ALIAS}" "Debug - WAN0 Status: ${WAN0STATUS}"
   elif [[ "${WANPREFIX}" == "${WAN1}" ]] &>/dev/null;then
-    { [[ -n "${READYSTATE+x}" ]] &>/dev/null && [[ -n "${WAN1STATUS+x}" ]] &>/dev/null && [[ -n "${STATUS+x}" ]] &>/dev/null ;} && { [[ "${READYSTATE}" != "0" ]] &>/dev/null && [[ "${WAN1STATUS}" != "${STATUS}" ]] &>/dev/null && { [[ "${email}" != "1" ]] &>/dev/null && email="1" ;} ;}
+    # MODIFIED: The old immediate email trigger on any WAN1STATUS change has been replaced with a call to
+    # checkwan1emailgrace(), which applies the WAN1EMAILGRACE grace period before triggering a "Failure
+    # Detected" email for WAN1 (backup link). The WAN1STATUS update below (and therefore the failover
+    # logic) remains immediate and is not affected by this delay.
+    checkwan1emailgrace
     [[ -n "${STATUS+x}" ]] &>/dev/null && WAN1STATUS="${STATUS}"
     [[ -n "${PINGPATH+x}" ]] &>/dev/null && WAN1PINGPATH="${PINGPATH}"
     [[ -n "${PACKETLOSS+x}" ]] &>/dev/null && WAN1PACKETLOSS="${PACKETLOSS}"
@@ -4415,7 +4526,10 @@ elif [[ "${WANSTATUSMODE}" == "2" ]] &>/dev/null;then
   [[ "$(nvram get wan0_enable & nvramcheck)" == "1" ]] &>/dev/null && [[ "$(nvram get wan0_auxstate_t & nvramcheck)" == "0" ]] &>/dev/null && { [[ "$(nvram get wan0_state_t & nvramcheck)" != "2" ]] &>/dev/null || [[ "${WAN0PACKETLOSS}" == "100%" ]] &>/dev/null ;} && WAN0STATUS="DISCONNECTED" && email="1"
   [[ "$(nvram get wan0_enable & nvramcheck)" == "1" ]] &>/dev/null && [[ "$(nvram get wan0_auxstate_t & nvramcheck)" != "0" ]] &>/dev/null && WAN0STATUS="UNPLUGGED" && email="1"
   [[ "$(nvram get wan0_enable & nvramcheck)" == "0" ]] &>/dev/null && WAN0STATUS="DISABLED" && email="1"
-  [[ "$(nvram get wan1_enable & nvramcheck)" == "1" ]] &>/dev/null && [[ "$(nvram get wan1_auxstate_t & nvramcheck)" == "0" ]] &>/dev/null && { [[ "$(nvram get wan1_state_t & nvramcheck)" != "2" ]] &>/dev/null || [[ "${WAN1PACKETLOSS}" == "100%" ]] &>/dev/null ;} && WAN1STATUS="DISCONNECTED" && email="1"
+  # MODIFIED: The old immediate "&& email="1"" has been replaced with a call to checkwan1emailgrace (the
+  # WAN1EMAILGRACE grace period), to avoid an email on every micro-outage of the WAN1 backup link.
+  # WAN1STATUS still gets updated immediately (no impact on the failover logic).
+  [[ "$(nvram get wan1_enable & nvramcheck)" == "1" ]] &>/dev/null && [[ "$(nvram get wan1_auxstate_t & nvramcheck)" == "0" ]] &>/dev/null && { [[ "$(nvram get wan1_state_t & nvramcheck)" != "2" ]] &>/dev/null || [[ "${WAN1PACKETLOSS}" == "100%" ]] &>/dev/null ;} && WAN1STATUS="DISCONNECTED" && { STATUS="DISCONNECTED" ; checkwan1emailgrace ; unset STATUS ;}
   [[ "$(nvram get wan1_enable & nvramcheck)" == "1" ]] &>/dev/null && [[ "$(nvram get wan1_auxstate_t & nvramcheck)" != "0" ]] &>/dev/null && WAN1STATUS="UNPLUGGED" && email="1"
   [[ "$(nvram get wan1_enable & nvramcheck)" == "0" ]] &>/dev/null && WAN1STATUS="DISABLED" && email="1"
 fi
@@ -5066,6 +5180,12 @@ while [[ "${WANSMODE}" == "fo" ]] &>/dev/null && [[ "${WAN0PRIMARY}" == "1" ]] &
     [[ "${WAN0STATE}" != "2" ]] &>/dev/null && nvram set wan0_state_t="2"
     [[ "${WAN1STATE}" != "2" ]] &>/dev/null && nvram set wan1_state_t="2"
     [[ "${email}" == "1" ]] &>/dev/null && email="0"
+    # ADDED: WAN1 recovered while the grace window was running (no failure email was sent): close the window so the
+    # next outage starts a fresh WAN1EMAILGRACE timer, and do not notify.
+    if [[ -n "${WAN1FAILURESTART:-}" ]] &>/dev/null && [[ "${WAN1EMAILSENT:-0}" != "1" ]] &>/dev/null;then
+      logger -p 5 -t "${ALIAS}" "Debug - WAN1 Email Grace - WAN1 recovered after $(($(date +%s)-${WAN1FAILURESTART})) seconds (Below ${WAN1EMAILGRACE:-30} second Grace Period) - Notification Suppressed"
+      unset WAN1FAILURESTART
+    fi
     continue
   elif { [[ "${WAN0PACKETLOSS}" == "100%" ]] &>/dev/null || [[ "${WAN0ENABLE}" == "0" ]] &>/dev/null || [[ "${WAN0STATE}" != "2" ]] &>/dev/null || [[ "${WAN0AUXSTATE}" != "0" ]] &>/dev/null || { [[ "${WAN0DUALWANDEV}" == "usb" ]] &>/dev/null && { [[ "${WAN0USBMODEMREADY}" == "0" ]] &>/dev/null || [[ -z "${WAN0IFNAME}" ]] &>/dev/null || [[ "${WAN0LINKWAN}" == "0" ]] &>/dev/null ;} ;} ;} \
   && { [[ "${WAN1ENABLE}" == "1" ]] &>/dev/null && { [[ "${WAN1PACKETLOSS}" == "0%" ]] &>/dev/null || [[ "${WAN1STATE}" == "2" ]] &>/dev/null || [[ "${WAN1AUXSTATE}" == "0" ]] &>/dev/null ;} ;};then
@@ -5078,6 +5198,16 @@ while [[ "${WANSMODE}" == "fo" ]] &>/dev/null && [[ "${WAN0PRIMARY}" == "1" ]] &
     wanstatus || return 1 && break
   elif { [[ "${WAN0PACKETLOSS}" == "0%" ]] &>/dev/null || [[ "${WAN0STATE}" == "2" ]] &>/dev/null ;} \
   && { [[ "${WAN1PACKETLOSS}" == "100%" ]] &>/dev/null || [[ "${WAN1ENABLE}" == "0" ]] &>/dev/null || [[ "${WAN1STATE}" != "2" ]] &>/dev/null || [[ "${WAN1AUXSTATE}" != "0" ]] &>/dev/null || { [[ "${WAN1DUALWANDEV}" == "usb" ]] &>/dev/null && { [[ "${WAN1USBMODEMREADY}" == "0" ]] &>/dev/null || [[ -z "${WAN1IFNAME}" ]] &>/dev/null || [[ "${WAN1LINKWAN}" == "0" ]] &>/dev/null ;} ;} ;} ;then
+    # MODIFIED: WAN0 (primary) is healthy and only WAN1 (backup link) is failing. This branch used to set the email flag
+    # and leave the monitor loop immediately, which runs failover() (switchwan, service restarts, email) on every WAN1
+    # micro-outage. While WAN1 (link up, not USB) is inside its WAN1EMAILGRACE window, we now stay in the monitor loop
+    # ("continue") and simply keep pinging. If WAN1 recovers, nothing else happens; if the outage outlasts the grace
+    # period, wan1graceactive returns false and the original behavior below runs. Hard failures (WAN1 disabled /
+    # unplugged / USB) still behave as before.
+    if [[ "${WAN1ENABLE}" == "1" ]] &>/dev/null && [[ "${WAN1AUXSTATE}" == "0" ]] &>/dev/null && [[ "${WAN1DUALWANDEV}" != "usb" ]] &>/dev/null && wan1graceactive start;then
+      logger -p 6 -t "${ALIAS}" "Debug - WAN1 Email Grace - ${WAN1} is inside its grace period, staying in the Failover Monitor Loop"
+      continue
+    fi
     [[ "${email}" == "0" ]] &>/dev/null && email="1"
     break
   elif { [[ "${WAN0PACKETLOSS}" == "100%" ]] &>/dev/null || [[ "${WAN0ENABLE}" == "0" ]] &>/dev/null || [[ "${WAN0STATE}" != "2" ]] &>/dev/null || [[ "${WAN0AUXSTATE}" != "0" ]] &>/dev/null || { [[ "${WAN0DUALWANDEV}" == "usb" ]] &>/dev/null && { [[ "${WAN0USBMODEMREADY}" == "0" ]] &>/dev/null || [[ -z "${WAN0IFNAME}" ]] &>/dev/null || [[ "${WAN0LINKWAN}" == "0" ]] &>/dev/null ;} ;} ;} \
@@ -5327,8 +5457,21 @@ while \
     [[ -z "${wan1disabled+x}" ]] &>/dev/null && wan1disabled="${pingfailure1}"
     [[ "${wandisabledloop}" == "1" ]] &>/dev/null && [[ "${pingfailure0}" == "1" ]] &>/dev/null && restartwan0
     [[ "${wandisabledloop}" == "1" ]] &>/dev/null && [[ "${pingfailure1}" == "1" ]] &>/dev/null && restartwan1
+    # ADDED: once the WAN1EMAILGRACE window has expired and WAN1 is still failing, send the failure email
+    # (checkwan1emailgrace logs "Failure Detected" and sets the email flag). The email is sent right here because the
+    # "else" branch below clears a pending email flag on steady-state iterations.
+    if [[ "${pingfailure1}" == "1" ]] &>/dev/null && [[ -n "${WAN1FAILURESTART:-}" ]] &>/dev/null && ! wan1graceactive;then
+      if [[ "${WAN1EMAILSENT:-0}" != "1" ]] &>/dev/null;then
+        STATUS="DISCONNECTED" ; checkwan1emailgrace ; unset STATUS
+        [[ "${email}" == "1" ]] &>/dev/null && { sendemail && email="0" ;}
+      fi
+    fi
     if { [[ "${pingfailure0}" != "${wan0disabled}" ]] &>/dev/null || [[ "${pingfailure1}" != "${wan1disabled}" ]] &>/dev/null ;} || { [[ "${pingfailure0}" == "0" ]] &>/dev/null && [[ "${pingfailure1}" == "0" ]] &>/dev/null ;};then
-      [[ "${email}" == "0" ]] &>/dev/null && email="1"
+      # MODIFIED: this unconditional email trigger is skipped when ONLY WAN1 changed and its failure was shorter than
+      # WAN1EMAILGRACE (no failure email was sent, so no recovery email either). WAN0 changes still notify immediately.
+      if [[ "${pingfailure0}" != "${wan0disabled}" ]] &>/dev/null || [[ -z "${WAN1FAILURESTART:-}" ]] &>/dev/null || [[ "${WAN1EMAILSENT:-0}" == "1" ]] &>/dev/null;then
+        [[ "${email}" == "0" ]] &>/dev/null && email="1"
+      fi
       [[ "${pingfailure0}" == "0" ]] &>/dev/null && logger -p 4 -st "${ALIAS}" "${FRIENDLYNAME} Disabled - ${WAN0} is enabled and connected"
       [[ "${pingfailure1}" == "0" ]] &>/dev/null && logger -p 4 -st "${ALIAS}" "${FRIENDLYNAME} Disabled - ${WAN1} is enabled and connected"
       [[ "${pingfailure0}" != "${wan0disabled}" ]] &>/dev/null && unset wandisabledloop && unset wan0disabled
